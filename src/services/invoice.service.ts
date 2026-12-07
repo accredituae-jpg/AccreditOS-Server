@@ -1,11 +1,16 @@
 import { Prisma } from "@prisma/client";
 
+export type TaxMode = "exclusive" | "inclusive";
+
 export class InvoiceCalculationService {
   /**
    * Round Decimal or number to 2 decimal places.
    */
-  static roundMoney(value: number | string | Prisma.Decimal): Prisma.Decimal {
-    return new Prisma.Decimal(value).toDecimalPlaces(2);
+  static roundMoney(
+    value: number | string | Prisma.Decimal,
+    rounding: Prisma.Decimal.Rounding = Prisma.Decimal.ROUND_HALF_UP
+  ): Prisma.Decimal {
+    return new Prisma.Decimal(value).toDecimalPlaces(2, rounding);
   }
 
   static calculateLineSubtotal(
@@ -83,7 +88,16 @@ export class InvoiceCalculationService {
     }
   }
 
-  static recalculateInvoiceTotals(lineItems: any[], globalDiscount: number | string | Prisma.Decimal) {
+  static recalculateInvoiceTotals(
+    lineItems: any[],
+    globalDiscount: number | string | Prisma.Decimal,
+    options?: { taxMode?: TaxMode }
+  ) {
+    const taxMode: TaxMode = options?.taxMode === "inclusive" ? "inclusive" : "exclusive";
+    const vatRounding =
+      taxMode === "inclusive"
+        ? Prisma.Decimal.ROUND_HALF_EVEN
+        : Prisma.Decimal.ROUND_HALF_UP;
     let subtotal = new Prisma.Decimal(0);
     let lineDiscountsSum = new Prisma.Decimal(0);
 
@@ -120,7 +134,7 @@ export class InvoiceCalculationService {
         lineBase = new Prisma.Decimal(0);
       }
 
-      const lineVat = this.roundMoney(lineBase.mul(vatPct.div(100)));
+      const lineVat = this.roundMoney(lineBase.mul(vatPct.div(100)), vatRounding);
       const lineTotal = this.roundMoney(lineBase.add(lineVat));
 
       return {
@@ -133,8 +147,8 @@ export class InvoiceCalculationService {
 
     const totalDiscount = lineDiscountsSum.add(globalDisc);
     const taxableAmount = Prisma.Decimal.max(0, subtotal.sub(totalDiscount));
-    // UAE FTA VAT: 5% assessed on the net taxable amount
-    const overallVat = this.roundMoney(taxableAmount.mul(5).div(100));
+    // UAE FTA VAT: 5% assessed on the net taxable amount (half-even in inclusive mode preserves exact gross totals)
+    const overallVat = this.roundMoney(taxableAmount.mul(5).div(100), vatRounding);
 
     // Reconcile rounding delta between line items and overall VAT
     const lineVatSum = updatedLineItems.reduce((acc, li) => acc.add(li.lineVat), new Prisma.Decimal(0));

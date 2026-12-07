@@ -53,7 +53,8 @@ export class FinancialCalculationService {
           discount: item.discount,
           vatPercent: item.vatPercent
         })),
-        globalDiscount
+        globalDiscount,
+        { taxMode: (invoice as any).taxMode === "inclusive" ? "inclusive" : "exclusive" }
       );
 
       // Align line item subtotal, VAT and total in DB with post-discount VAT

@@ -227,6 +227,7 @@ const mapInvoiceResponse = (inv: any) => {
     dueDate: formatDate(inv.dueDate),
     description: inv.description,
     currency: inv.currency,
+    taxMode: inv.taxMode || "exclusive",
     notes: inv.notes,
     terms: inv.terms,
     createdById: inv.createdById,
@@ -1110,7 +1111,9 @@ router.post(
       notes,
       terms,
       status,
+      taxMode,
     } = req.body;
+    const resolvedTaxMode = taxMode === "inclusive" ? "inclusive" : "exclusive";
 
     const missingFields: string[] = [];
     if (!clientId) missingFields.push("clientId");
@@ -1208,6 +1211,7 @@ router.post(
       const invoiceTotals = InvoiceCalculationService.recalculateInvoiceTotals(
         calculatedLineItems,
         globalDisc,
+        { taxMode: resolvedTaxMode },
       );
       const finalLineItems = invoiceTotals.lineItems;
       logger.info(
@@ -1336,6 +1340,7 @@ router.post(
               paidAmount: new Prisma.Decimal(0.0),
               balance: invoiceTotals.totalAmount,
               status: status || "draft",
+              taxMode: resolvedTaxMode,
               date: parseDate(date),
               dueDate: parseDate(dueDate),
               description: description || "",
@@ -1412,7 +1417,9 @@ router.put(
       mobile,
       referenceContact,
       trnNo,
+      taxMode,
     } = req.body;
+    const resolvedTaxMode = taxMode === "inclusive" ? "inclusive" : taxMode === "exclusive" ? "exclusive" : undefined;
     const discountVal =
       discountAmount !== undefined ? discountAmount : req.body.discount;
 
@@ -1614,6 +1621,7 @@ router.put(
                 discountVal !== undefined
                   ? new Prisma.Decimal(discountVal)
                   : undefined,
+              taxMode: resolvedTaxMode,
               notes,
               terms,
               location: location !== undefined ? location : undefined,

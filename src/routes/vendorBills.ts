@@ -12,6 +12,19 @@ import {
 
 const router = Router();
 
+// Helper: parse YYYY-MM-DD at UTC noon to prevent timezone boundary date shifts
+function parseVendorDate(dStr: any): Date {
+  if (!dStr) return new Date();
+  if (dStr instanceof Date) return dStr;
+  const str = String(dStr).trim();
+  const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
+  }
+  const d = new Date(str);
+  return isNaN(d.getTime()) ? new Date() : d;
+}
+
 // Helper: validate status transitions for Vendor Bills
 function validateVendorBillTransition(currentStatus: VendorBillStatus, newStatus: VendorBillStatus): void {
   if (currentStatus === newStatus) return;
@@ -48,6 +61,7 @@ const vendorBillInclude = {
 const mapVendorBillResponse = (bill: any) => ({
   id: bill.id,
   billNumber: bill.billNumber,
+  supplierInvoiceNumber: bill.supplierInvoiceNumber || null,
   awardingBodyId: bill.awardingBodyId,
   vendorName: bill.vendorName,
   vendorTRN: bill.vendorTRN,
@@ -375,6 +389,7 @@ router.get("/vendor-bills", authenticateJWT, requirePermission(["finance", "repo
     if (search) {
       where.OR = [
         { billNumber: { contains: search, mode: "insensitive" } },
+        { supplierInvoiceNumber: { contains: search, mode: "insensitive" } },
         { vendorName: { contains: search, mode: "insensitive" } },
         { notes: { contains: search, mode: "insensitive" } },
       ];
@@ -451,6 +466,8 @@ router.get("/vendor-bills/:id", authenticateJWT, requirePermission("finance"), a
 router.post("/vendor-bills", authenticateJWT, requirePermission("create_invoice"), authorizeRoles(["super_admin", "admin", "operation_admin"]), async (req: any, res): Promise<void> => {
   const {
     awardingBodyId,
+    supplierInvoiceNumber,
+    date,
     dueDate,
     certificateIds, // string[]
     billingPeriodStart,
@@ -572,6 +589,7 @@ router.post("/vendor-bills", authenticateJWT, requirePermission("create_invoice"
       const bill = await tx.vendorBill.create({
         data: {
           billNumber,
+          supplierInvoiceNumber: supplierInvoiceNumber ? String(supplierInvoiceNumber).trim() : null,
           awardingBodyId: awardingBody.id,
           vendorName: awardingBody.name,
           vendorTRN: awardingBody.trnNo || null,
@@ -580,15 +598,16 @@ router.post("/vendor-bills", authenticateJWT, requirePermission("create_invoice"
           vendorEmail: awardingBody.email || null,
           vendorPoBox: awardingBody.poBox || null,
           vendorContactPerson: awardingBody.contactPerson || null,
-          billingPeriodStart: billingPeriodStart ? new Date(billingPeriodStart) : null,
-          billingPeriodEnd: billingPeriodEnd ? new Date(billingPeriodEnd) : null,
+          billingPeriodStart: billingPeriodStart ? parseVendorDate(billingPeriodStart) : null,
+          billingPeriodEnd: billingPeriodEnd ? parseVendorDate(billingPeriodEnd) : null,
           subtotal: new Prisma.Decimal(subtotal),
           vatAmount: new Prisma.Decimal(totalVat),
           totalAmount: new Prisma.Decimal(totalAmount),
           paidAmount: new Prisma.Decimal(0.0),
           balance: new Prisma.Decimal(totalAmount),
           status: billStatus,
-          dueDate: new Date(dueDate),
+          date: date ? parseVendorDate(date) : new Date(),
+          dueDate: parseVendorDate(dueDate),
           notes,
           createdById: req.user.id,
           createdByName: req.user.name,
@@ -632,6 +651,8 @@ router.post("/vendor-bills", authenticateJWT, requirePermission("create_invoice"
 router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("create_invoice"), authorizeRoles(["super_admin", "admin", "operation_admin"]), async (req: any, res): Promise<void> => {
   const {
     awardingBodyId,
+    supplierInvoiceNumber,
+    date,
     certificateIds,
     amount,
     paymentDate,
@@ -758,6 +779,7 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
         targetBill = await tx.vendorBill.create({
           data: {
             billNumber,
+            supplierInvoiceNumber: supplierInvoiceNumber ? String(supplierInvoiceNumber).trim() : null,
             awardingBodyId: awardingBody.id,
             vendorName: awardingBody.name,
             vendorTRN: awardingBody.trnNo || null,
@@ -772,6 +794,7 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
             paidAmount: new Prisma.Decimal(initialPaid),
             balance: new Prisma.Decimal(initialBalance),
             status: billStatus,
+            date: date ? parseVendorDate(date) : new Date(),
             dueDate: new Date(),
             notes: notes ? notes.trim() : `Consolidated payment for ${awardingBody.name}`,
             createdById: req.user.id,
@@ -903,6 +926,8 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
 router.put("/vendor-bills/:id", authenticateJWT, requirePermission("edit_invoice"), authorizeRoles(["super_admin", "admin", "operation_admin"]), async (req: any, res): Promise<void> => {
   const id = req.params.id as string;
   const {
+    supplierInvoiceNumber,
+    date,
     dueDate,
     billingPeriodStart,
     billingPeriodEnd,
@@ -1039,10 +1064,14 @@ router.put("/vendor-bills/:id", authenticateJWT, requirePermission("edit_invoice
         updatedByName: req.user.name,
       };
 
-      if (dueDate) updateData.dueDate = new Date(dueDate);
+      if (supplierInvoiceNumber !== undefined) {
+        updateData.supplierInvoiceNumber = supplierInvoiceNumber ? String(supplierInvoiceNumber).trim() : null;
+      }
+      if (date) updateData.date = parseVendorDate(date);
+      if (dueDate) updateData.dueDate = parseVendorDate(dueDate);
       if (notes !== undefined) updateData.notes = notes;
-      if (billingPeriodStart !== undefined) updateData.billingPeriodStart = billingPeriodStart ? new Date(billingPeriodStart) : null;
-      if (billingPeriodEnd !== undefined) updateData.billingPeriodEnd = billingPeriodEnd ? new Date(billingPeriodEnd) : null;
+      if (billingPeriodStart !== undefined) updateData.billingPeriodStart = billingPeriodStart ? parseVendorDate(billingPeriodStart) : null;
+      if (billingPeriodEnd !== undefined) updateData.billingPeriodEnd = billingPeriodEnd ? parseVendorDate(billingPeriodEnd) : null;
       if (vendorTRN !== undefined) updateData.vendorTRN = vendorTRN;
       if (vendorLocation !== undefined) updateData.vendorLocation = vendorLocation;
       if (vendorPhone !== undefined) updateData.vendorPhone = vendorPhone;

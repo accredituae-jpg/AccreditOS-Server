@@ -214,6 +214,7 @@ model Invoice {
   dueDate                DateTime
   description            String
   currency               String              @default("AED")
+  taxMode                String              @default("exclusive")
   notes                  String?
   terms                  String?
   createdById            String?
@@ -446,9 +447,10 @@ model AwardingBody {
 }
 
 model VendorBill {
-  id                  String               @id @default(uuid())
-  billNumber          String               @unique
-  awardingBodyId      String
+  id                    String               @id @default(uuid())
+  billNumber            String               @unique
+  supplierInvoiceNumber String?
+  awardingBodyId        String
   vendorName          String
   vendorTRN           String?
   vendorLocation      String?
