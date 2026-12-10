@@ -654,6 +654,7 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
     supplierInvoiceNumber,
     date,
     certificateIds,
+    billIds,
     amount,
     paymentDate,
     paymentMethod,
@@ -684,9 +685,47 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
     }
 
     const hasNewCerts = Array.isArray(certificateIds) && certificateIds.length > 0;
+    const hasExplicitBillIds = Array.isArray(billIds);
+
+    if (!hasNewCerts && hasExplicitBillIds && billIds.length === 0) {
+      res.status(400).json({ error: "Select at least one open bill or certificate to pay." });
+      return;
+    }
 
     const result = await prisma.$transaction(async (tx) => {
-      let targetBill: any = null;
+      const validMethod: VendorPaymentMethod =
+        paymentMethod === "CHEQUE"
+          ? "CHEQUE"
+          : paymentMethod === "CASH"
+          ? "CASH"
+          : "BANK_TRANSFER";
+      const parsedPayDate = paymentDate ? parseVendorDate(paymentDate) : new Date();
+
+      const nextPaymentNumber = async (): Promise<string> => {
+        let paySeq = await tx.sequence.findUnique({ where: { name: "vendor_payment" } });
+        if (!paySeq) {
+          const maxResult = await tx.$queryRaw<Array<{ max_number: number | null }>>`
+            SELECT MAX((regexp_replace("paymentNumber", '[^0-9]', '', 'g'))::int) AS max_number
+            FROM "VendorPayment"
+            WHERE "paymentNumber" LIKE 'PAY-%'
+          `;
+          const maxExisting = maxResult[0]?.max_number;
+          const initialValue = maxExisting !== null && maxExisting !== undefined ? maxExisting : 8000;
+          paySeq = await tx.sequence.create({
+            data: { name: "vendor_payment", currentValue: initialValue },
+          });
+        }
+        const updatedPaySeq = await tx.sequence.update({
+          where: { name: "vendor_payment" },
+          data: { currentValue: { increment: 1 } },
+        });
+        return `PAY-${updatedPaySeq.currentValue}`;
+      };
+
+      let remainingToAllocate = Number(payAmt.toFixed(2));
+      const updatedBills: any[] = [];
+      const createdPayments: any[] = [];
+      let newBillId: string | null = null;
 
       if (hasNewCerts) {
         // 1. Release any previously cancelled vendor bill line items holding these certificate IDs
@@ -772,11 +811,11 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
         });
 
         const totalAmount = subtotal.add(totalVat).toDecimalPlaces(2);
-        const initialPaid = Math.min(payAmt, Number(totalAmount));
-        const initialBalance = Math.max(0, Number(totalAmount) - initialPaid);
+        const initialPaid = Number(Math.min(remainingToAllocate, Number(totalAmount)).toFixed(2));
+        const initialBalance = Number(Math.max(0, Number(totalAmount) - initialPaid).toFixed(2));
         const billStatus: VendorBillStatus = initialBalance <= 0.001 ? "PAID" : (initialPaid > 0 ? "PARTIALLY_PAID" : "ISSUED");
 
-        targetBill = await tx.vendorBill.create({
+        const createdBill = await tx.vendorBill.create({
           data: {
             billNumber,
             supplierInvoiceNumber: supplierInvoiceNumber ? String(supplierInvoiceNumber).trim() : null,
@@ -803,7 +842,10 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
               create: lineItemsData,
             },
           },
+          include: vendorBillInclude,
         });
+
+        newBillId = createdBill.id;
 
         if (abFee > 0) {
           await tx.certificate.updateMany({
@@ -811,101 +853,121 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
             data: { awardingBodyFee: abFee },
           });
         }
-      } else {
-        // Find existing open bill with balance for this awarding body
-        targetBill = await tx.vendorBill.findFirst({
+
+        if (initialPaid > 0) {
+          const paymentNumber = await nextPaymentNumber();
+          const payment = await tx.vendorPayment.create({
+            data: {
+              billId: createdBill.id,
+              paymentNumber,
+              amount: new Prisma.Decimal(initialPaid),
+              paymentDate: parsedPayDate,
+              paymentMethod: validMethod,
+              referenceNo: referenceNo || null,
+              bankAccount: bankAccount || null,
+              notes: notes || null,
+              createdById: req.user.id,
+              createdByName: req.user.name,
+            },
+          });
+          createdPayments.push(payment);
+          remainingToAllocate = Number((remainingToAllocate - initialPaid).toFixed(2));
+        }
+
+        updatedBills.push(createdBill);
+      }
+
+      // Apply remaining payment amount across open bills in chronological order (no single-bill overpayment)
+      if (remainingToAllocate > 0.001) {
+        const openBills = await tx.vendorBill.findMany({
           where: {
             awardingBodyId: awardingBody.id,
             status: { in: ["DRAFT", "ISSUED", "PARTIALLY_PAID"] },
             balance: { gt: 0 },
+            ...(hasExplicitBillIds ? { id: { in: billIds } } : {}),
+            ...(newBillId ? { id: { not: newBillId } } : {}),
           },
-          orderBy: { createdAt: "asc" },
+          orderBy: [{ date: "asc" }, { createdAt: "asc" }],
         });
 
-        if (!targetBill) {
-          throw new Error("No pending certificates or open bills with outstanding balance found for this vendor.");
+        if (openBills.length === 0) {
+          throw new Error(
+            hasNewCerts
+              ? `Payment amount exceeds the newly billed certificates and no open bills remain for ${awardingBody.name}.`
+              : "No pending certificates or open bills with outstanding balance found for this vendor."
+          );
+        }
+
+        const totalOpenBalance = openBills.reduce((sum, b) => sum + Number(b.balance), 0);
+        if (remainingToAllocate > totalOpenBalance + 0.01) {
+          throw new Error(
+            `Payment amount remaining (${remainingToAllocate.toFixed(2)} AED) exceeds open bill balances (${totalOpenBalance.toFixed(2)} AED).`
+          );
+        }
+
+        for (const bill of openBills) {
+          if (remainingToAllocate <= 0.001) break;
+          const billBalance = Number(bill.balance);
+          const allocAmt = Number(Math.min(remainingToAllocate, billBalance).toFixed(2));
+          if (allocAmt <= 0) continue;
+
+          const paymentNumber = await nextPaymentNumber();
+          const payment = await tx.vendorPayment.create({
+            data: {
+              billId: bill.id,
+              paymentNumber,
+              amount: new Prisma.Decimal(allocAmt),
+              paymentDate: parsedPayDate,
+              paymentMethod: validMethod,
+              referenceNo: referenceNo || null,
+              bankAccount: bankAccount || null,
+              notes: notes || null,
+              createdById: req.user.id,
+              createdByName: req.user.name,
+            },
+          });
+          createdPayments.push(payment);
+
+          const newPaid = Number((Number(bill.paidAmount) + allocAmt).toFixed(2));
+          const newBalance = Number(Math.max(0, Number(bill.totalAmount) - newPaid).toFixed(2));
+          const newStatus: VendorBillStatus = newBalance <= 0.001 ? "PAID" : "PARTIALLY_PAID";
+
+          const updatedBill = await tx.vendorBill.update({
+            where: { id: bill.id },
+            data: {
+              paidAmount: new Prisma.Decimal(newPaid),
+              balance: new Prisma.Decimal(newBalance),
+              status: newStatus,
+              updatedById: req.user.id,
+              updatedByName: req.user.name,
+            },
+            include: vendorBillInclude,
+          });
+          updatedBills.push(updatedBill);
+          remainingToAllocate = Number((remainingToAllocate - allocAmt).toFixed(2));
         }
       }
 
-      // 5. Generate PAY-800X sequence
-      let paySeq = await tx.sequence.findUnique({ where: { name: "vendor_payment" } });
-      if (!paySeq) {
-        const maxResult = await tx.$queryRaw<Array<{ max_number: number | null }>>`
-          SELECT MAX((regexp_replace("paymentNumber", '[^0-9]', '', 'g'))::int) AS max_number
-          FROM "VendorPayment"
-          WHERE "paymentNumber" LIKE 'PAY-%'
-        `;
-        const maxExisting = maxResult[0]?.max_number;
-        const initialValue = maxExisting !== null && maxExisting !== undefined ? maxExisting : 8000;
-        paySeq = await tx.sequence.create({
-          data: { name: "vendor_payment", currentValue: initialValue },
-        });
-      }
-
-      const updatedPaySeq = await tx.sequence.update({
-        where: { name: "vendor_payment" },
-        data: { currentValue: { increment: 1 } },
-      });
-
-      const paymentNumber = `PAY-${updatedPaySeq.currentValue}`;
-      const validMethod: VendorPaymentMethod =
-        paymentMethod === "CHEQUE"
-          ? "CHEQUE"
-          : paymentMethod === "CASH"
-          ? "CASH"
-          : "BANK_TRANSFER";
-
-      const payment = await tx.vendorPayment.create({
-        data: {
-          billId: targetBill.id,
-          paymentNumber,
-          amount: new Prisma.Decimal(payAmt),
-          paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
-          paymentMethod: validMethod,
-          referenceNo: referenceNo || null,
-          bankAccount: bankAccount || null,
-          notes: notes || null,
-          createdById: req.user.id,
-          createdByName: req.user.name,
-        },
-      });
-
-      if (!hasNewCerts) {
-        // Update balance on existing bill
-        const newPaid = Number(targetBill.paidAmount) + payAmt;
-        const newBalance = Math.max(0, Number(targetBill.totalAmount) - newPaid);
-        const newStatus: VendorBillStatus = newBalance <= 0.001 ? "PAID" : "PARTIALLY_PAID";
-
-        targetBill = await tx.vendorBill.update({
-          where: { id: targetBill.id },
-          data: {
-            paidAmount: new Prisma.Decimal(newPaid),
-            balance: new Prisma.Decimal(newBalance),
-            status: newStatus,
-            updatedById: req.user.id,
-            updatedByName: req.user.name,
-          },
-          include: vendorBillInclude,
-        });
-      } else {
-        targetBill = await tx.vendorBill.findUnique({
-          where: { id: targetBill.id },
-          include: vendorBillInclude,
-        });
-      }
-
-      return { bill: targetBill, payment };
+      const primaryBill = updatedBills[0];
+      const primaryPayment = createdPayments[0];
+      return {
+        bill: primaryBill,
+        payment: primaryPayment,
+        bills: updatedBills,
+        payments: createdPayments,
+      };
     }, { maxWait: 60000, timeout: 60000 });
 
-    logger.info({ billId: result.bill.id, paymentId: result.payment.id }, "Vendor payment recorded successfully");
+    logger.info({ billCount: result.bills.length, paymentCount: result.payments.length }, "Vendor payment recorded successfully");
+    const billNumsLabel = result.bills.map((b: any) => b.billNumber).join(", ");
     await recordAudit({
       entity: "VendorPayment",
       action: "Created",
       entityId: result.payment.id,
       performedById: req.user.id,
       performedByName: req.user.name,
-      details: `Recorded vendor payment of AED ${payAmt.toFixed(2)} for ${awardingBody.name} on Bill #${result.bill.billNumber}`,
-      data: { amount: payAmt, billNumber: result.bill.billNumber, vendorName: awardingBody.name },
+      details: `Recorded vendor payment of AED ${payAmt.toFixed(2)} for ${awardingBody.name} across ${billNumsLabel}`,
+      data: { amount: payAmt, billNumbers: billNumsLabel, vendorName: awardingBody.name },
     }).catch(() => {});
 
     res.status(201).json({
@@ -913,7 +975,9 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
       message: `Payment of AED ${payAmt.toFixed(2)} recorded for ${awardingBody.name}.`,
       data: {
         bill: mapVendorBillResponse(result.bill),
+        bills: result.bills.map((b: any) => mapVendorBillResponse(b)),
         payment: result.payment,
+        payments: result.payments,
       },
     });
   } catch (err: any) {
