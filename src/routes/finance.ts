@@ -227,7 +227,7 @@ const mapInvoiceResponse = (inv: any) => {
     dueDate: formatDate(inv.dueDate),
     description: inv.description,
     currency: inv.currency,
-    taxMode: inv.taxMode || "exclusive",
+    taxMode: inv.taxMode === "manual" ? "manual" : inv.taxMode || "exclusive",
     notes: inv.notes,
     terms: inv.terms,
     createdById: inv.createdById,
@@ -1113,7 +1113,12 @@ router.post(
       status,
       taxMode,
     } = req.body;
-    const resolvedTaxMode = taxMode === "inclusive" ? "inclusive" : "exclusive";
+    const resolvedTaxMode =
+      taxMode === "manual"
+        ? "manual"
+        : taxMode === "inclusive"
+        ? "inclusive"
+        : "exclusive";
 
     const missingFields: string[] = [];
     if (!clientId) missingFields.push("clientId");
@@ -1174,11 +1179,14 @@ router.post(
           qty,
           price,
         );
-        const lineVat = InvoiceCalculationService.calculateLineVat(
-          lineSubtotal,
-          disc,
-          vatPct,
-        );
+        const lineVat =
+          resolvedTaxMode === "manual" && li.lineVat !== undefined && li.lineVat !== null
+            ? InvoiceCalculationService.roundMoney(li.lineVat)
+            : InvoiceCalculationService.calculateLineVat(
+                lineSubtotal,
+                disc,
+                vatPct,
+              );
         const lineTotal = InvoiceCalculationService.calculateLineTotal(
           lineSubtotal,
           disc,
@@ -1419,7 +1427,14 @@ router.put(
       trnNo,
       taxMode,
     } = req.body;
-    const resolvedTaxMode = taxMode === "inclusive" ? "inclusive" : taxMode === "exclusive" ? "exclusive" : undefined;
+    const resolvedTaxMode =
+      taxMode === "manual"
+        ? "manual"
+        : taxMode === "inclusive"
+        ? "inclusive"
+        : taxMode === "exclusive"
+        ? "exclusive"
+        : undefined;
     const discountVal =
       discountAmount !== undefined ? discountAmount : req.body.discount;
 
@@ -1520,11 +1535,15 @@ router.put(
 
               const lineSubtotal =
                 InvoiceCalculationService.calculateLineSubtotal(qty, price);
-              const lineVat = InvoiceCalculationService.calculateLineVat(
-                lineSubtotal,
-                disc,
-                vatPct,
-              );
+              const effectiveMode = resolvedTaxMode || (existingInvoice as any).taxMode;
+              const lineVat =
+                effectiveMode === "manual" && li.lineVat !== undefined && li.lineVat !== null
+                  ? InvoiceCalculationService.roundMoney(li.lineVat)
+                  : InvoiceCalculationService.calculateLineVat(
+                      lineSubtotal,
+                      disc,
+                      vatPct,
+                    );
               const lineTotal = InvoiceCalculationService.calculateLineTotal(
                 lineSubtotal,
                 disc,

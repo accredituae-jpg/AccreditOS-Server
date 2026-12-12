@@ -45,16 +45,25 @@ export class FinancialCalculationService {
       const currentDiscountAmount = new Prisma.Decimal(invoice.discountAmount || 0);
       const globalDiscount = Prisma.Decimal.max(0, currentDiscountAmount.sub(lineDiscountsSum));
 
+      const invTaxMode = (invoice as any).taxMode;
       const totals = InvoiceCalculationService.recalculateInvoiceTotals(
         invoice.lineItems.map(item => ({
           id: item.id,
           quantity: item.quantity,
           unitPrice: item.unitPrice,
           discount: item.discount,
-          vatPercent: item.vatPercent
+          vatPercent: item.vatPercent,
+          lineVat: item.lineVat,
         })),
         globalDiscount,
-        { taxMode: (invoice as any).taxMode === "inclusive" ? "inclusive" : "exclusive" }
+        {
+          taxMode:
+            invTaxMode === "manual"
+              ? "manual"
+              : invTaxMode === "inclusive"
+              ? "inclusive"
+              : "exclusive",
+        }
       );
 
       // Align line item subtotal, VAT and total in DB with post-discount VAT

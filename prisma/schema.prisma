@@ -512,7 +512,7 @@ model VendorBillLineItem {
 model VendorPayment {
   id            String              @id @default(uuid())
   billId        String
-  paymentNumber String              @unique
+  paymentNumber String
   amount        Decimal             @db.Decimal(12, 2)
   paymentDate   DateTime            @default(now())
   paymentMethod VendorPaymentMethod
@@ -526,6 +526,7 @@ model VendorPayment {
   vendorBill    VendorBill          @relation(fields: [billId], references: [id])
 
   @@index([billId])
+  @@index([paymentNumber])
 }
 
 model PermissionConfig {

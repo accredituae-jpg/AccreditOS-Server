@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 
-export type TaxMode = "exclusive" | "inclusive";
+export type TaxMode = "exclusive" | "inclusive" | "manual";
 
 export class InvoiceCalculationService {
   /**
@@ -93,7 +93,12 @@ export class InvoiceCalculationService {
     globalDiscount: number | string | Prisma.Decimal,
     options?: { taxMode?: TaxMode }
   ) {
-    const taxMode: TaxMode = options?.taxMode === "inclusive" ? "inclusive" : "exclusive";
+    const taxMode: TaxMode =
+      options?.taxMode === "manual"
+        ? "manual"
+        : options?.taxMode === "inclusive"
+        ? "inclusive"
+        : "exclusive";
     const vatRounding =
       taxMode === "inclusive"
         ? Prisma.Decimal.ROUND_HALF_EVEN
@@ -134,7 +139,10 @@ export class InvoiceCalculationService {
         lineBase = new Prisma.Decimal(0);
       }
 
-      const lineVat = this.roundMoney(lineBase.mul(vatPct.div(100)), vatRounding);
+      const lineVat =
+        taxMode === "manual" && item.lineVat !== undefined && item.lineVat !== null
+          ? this.roundMoney(item.lineVat)
+          : this.roundMoney(lineBase.mul(vatPct.div(100)), vatRounding);
       const lineTotal = this.roundMoney(lineBase.add(lineVat));
 
       return {
@@ -147,20 +155,26 @@ export class InvoiceCalculationService {
 
     const totalDiscount = lineDiscountsSum.add(globalDisc);
     const taxableAmount = Prisma.Decimal.max(0, subtotal.sub(totalDiscount));
-    // UAE FTA VAT: 5% assessed on the net taxable amount (half-even in inclusive mode preserves exact gross totals)
-    const overallVat = this.roundMoney(taxableAmount.mul(5).div(100), vatRounding);
-
-    // Reconcile rounding delta between line items and overall VAT
     const lineVatSum = updatedLineItems.reduce((acc, li) => acc.add(li.lineVat), new Prisma.Decimal(0));
-    const vatDelta = overallVat.sub(lineVatSum);
 
-    if (!vatDelta.isZero() && updatedLineItems.length > 0) {
-      const step = vatDelta.isPositive() ? new Prisma.Decimal("0.01") : new Prisma.Decimal("-0.01");
-      let remainingDelta = vatDelta.abs();
-      for (let i = updatedLineItems.length - 1; i >= 0 && remainingDelta.greaterThan(0); i--) {
-        updatedLineItems[i].lineVat = updatedLineItems[i].lineVat.add(step);
-        updatedLineItems[i].lineTotal = updatedLineItems[i].lineTotal.add(step);
-        remainingDelta = remainingDelta.sub(new Prisma.Decimal("0.01"));
+    // In manual mode, keep exact user-edited line VAT values without overriding or redistributing
+    const overallVat =
+      taxMode === "manual"
+        ? this.roundMoney(lineVatSum)
+        : this.roundMoney(taxableAmount.mul(5).div(100), vatRounding);
+
+    if (taxMode !== "manual") {
+      // Reconcile rounding delta between line items and overall VAT
+      const vatDelta = overallVat.sub(lineVatSum);
+
+      if (!vatDelta.isZero() && updatedLineItems.length > 0) {
+        const step = vatDelta.isPositive() ? new Prisma.Decimal("0.01") : new Prisma.Decimal("-0.01");
+        let remainingDelta = vatDelta.abs();
+        for (let i = updatedLineItems.length - 1; i >= 0 && remainingDelta.greaterThan(0); i--) {
+          updatedLineItems[i].lineVat = updatedLineItems[i].lineVat.add(step);
+          updatedLineItems[i].lineTotal = updatedLineItems[i].lineTotal.add(step);
+          remainingDelta = remainingDelta.sub(new Prisma.Decimal("0.01"));
+        }
       }
     }
 

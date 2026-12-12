@@ -25,6 +25,35 @@ function parseVendorDate(dStr: any): Date {
   return isNaN(d.getTime()) ? new Date() : d;
 }
 
+function normalizeVendorPaymentMethod(paymentMethod: any): VendorPaymentMethod {
+  return paymentMethod === "CHEQUE"
+    ? "CHEQUE"
+    : paymentMethod === "CASH"
+    ? "CASH"
+    : "BANK_TRANSFER";
+}
+
+async function allocateNextVendorPaymentNumber(tx: Prisma.TransactionClient): Promise<string> {
+  let paySeq = await tx.sequence.findUnique({ where: { name: "vendor_payment" } });
+  if (!paySeq) {
+    const maxResult = await tx.$queryRaw<Array<{ max_number: number | null }>>`
+      SELECT MAX((regexp_replace("paymentNumber", '[^0-9]', '', 'g'))::int) AS max_number
+      FROM "VendorPayment"
+      WHERE "paymentNumber" LIKE 'PAY-%'
+    `;
+    const maxExisting = maxResult[0]?.max_number;
+    const initialValue = maxExisting !== null && maxExisting !== undefined ? maxExisting : 8000;
+    paySeq = await tx.sequence.create({
+      data: { name: "vendor_payment", currentValue: initialValue },
+    });
+  }
+  const updatedPaySeq = await tx.sequence.update({
+    where: { name: "vendor_payment" },
+    data: { currentValue: { increment: 1 } },
+  });
+  return `PAY-${updatedPaySeq.currentValue}`;
+}
+
 // Helper: validate status transitions for Vendor Bills
 function validateVendorBillTransition(currentStatus: VendorBillStatus, newStatus: VendorBillStatus): void {
   if (currentStatus === newStatus) return;
@@ -110,7 +139,12 @@ const mapVendorBillResponse = (bill: any) => ({
     id: p.id,
     paymentNumber: p.paymentNumber,
     amount: Number(p.amount),
-    paymentDate: p.paymentDate.toISOString().split("T")[0],
+    paymentDate: new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Dubai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(p.paymentDate),
     paymentMethod: p.paymentMethod,
     referenceNo: p.referenceNo,
     bankAccount: p.bankAccount,
@@ -693,34 +727,10 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
     }
 
     const result = await prisma.$transaction(async (tx) => {
-      const validMethod: VendorPaymentMethod =
-        paymentMethod === "CHEQUE"
-          ? "CHEQUE"
-          : paymentMethod === "CASH"
-          ? "CASH"
-          : "BANK_TRANSFER";
+      const validMethod = normalizeVendorPaymentMethod(paymentMethod);
       const parsedPayDate = paymentDate ? parseVendorDate(paymentDate) : new Date();
-
-      const nextPaymentNumber = async (): Promise<string> => {
-        let paySeq = await tx.sequence.findUnique({ where: { name: "vendor_payment" } });
-        if (!paySeq) {
-          const maxResult = await tx.$queryRaw<Array<{ max_number: number | null }>>`
-            SELECT MAX((regexp_replace("paymentNumber", '[^0-9]', '', 'g'))::int) AS max_number
-            FROM "VendorPayment"
-            WHERE "paymentNumber" LIKE 'PAY-%'
-          `;
-          const maxExisting = maxResult[0]?.max_number;
-          const initialValue = maxExisting !== null && maxExisting !== undefined ? maxExisting : 8000;
-          paySeq = await tx.sequence.create({
-            data: { name: "vendor_payment", currentValue: initialValue },
-          });
-        }
-        const updatedPaySeq = await tx.sequence.update({
-          where: { name: "vendor_payment" },
-          data: { currentValue: { increment: 1 } },
-        });
-        return `PAY-${updatedPaySeq.currentValue}`;
-      };
+      // One single voucher/receipt number shared across all bill allocations in this payment
+      const sharedPaymentNumber = await allocateNextVendorPaymentNumber(tx);
 
       let remainingToAllocate = Number(payAmt.toFixed(2));
       const updatedBills: any[] = [];
@@ -855,11 +865,10 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
         }
 
         if (initialPaid > 0) {
-          const paymentNumber = await nextPaymentNumber();
           const payment = await tx.vendorPayment.create({
             data: {
               billId: createdBill.id,
-              paymentNumber,
+              paymentNumber: sharedPaymentNumber,
               amount: new Prisma.Decimal(initialPaid),
               paymentDate: parsedPayDate,
               paymentMethod: validMethod,
@@ -911,11 +920,10 @@ router.post("/vendor-bills/pay-vendor", authenticateJWT, requirePermission("crea
           const allocAmt = Number(Math.min(remainingToAllocate, billBalance).toFixed(2));
           if (allocAmt <= 0) continue;
 
-          const paymentNumber = await nextPaymentNumber();
           const payment = await tx.vendorPayment.create({
             data: {
               billId: bill.id,
-              paymentNumber,
+              paymentNumber: sharedPaymentNumber,
               amount: new Prisma.Decimal(allocAmt),
               paymentDate: parsedPayDate,
               paymentMethod: validMethod,
@@ -1248,6 +1256,140 @@ router.put("/vendor-bills/:id/status", authenticateJWT, requirePermission("edit_
   }
 });
 
+// POST /api/finance/vendor-bills/receipts
+// Record ONE unified Vendor Receipt / Payment Voucher covering one or more bills for the same vendor
+router.post("/vendor-bills/receipts", authenticateJWT, requirePermission("edit_invoice"), authorizeRoles(["super_admin", "admin", "operation_admin"]), async (req: any, res): Promise<void> => {
+  const { awardingBodyId, allocations, paymentDate, paymentMethod, referenceNo, bankAccount, notes } = req.body;
+
+  if (!Array.isArray(allocations) || allocations.length === 0) {
+    res.status(400).json({ error: "Select at least one vendor bill to pay." });
+    return;
+  }
+  if (!paymentMethod) {
+    res.status(400).json({ error: "paymentMethod is required." });
+    return;
+  }
+
+  // Merge any duplicate billId entries cleanly
+  const mergedMap = new Map<string, number>();
+  for (const item of allocations) {
+    const billId = String(item?.billId || "").trim();
+    const amt = Number(parseFloat(item?.amount));
+    if (!billId || !amt || amt <= 0) {
+      res.status(400).json({ error: "Each selected bill must have a valid positive payment amount." });
+      return;
+    }
+    mergedMap.set(billId, Number(((mergedMap.get(billId) || 0) + amt).toFixed(2)));
+  }
+
+  const normalizedAllocations = Array.from(mergedMap.entries()).map(([billId, amount]) => ({ billId, amount }));
+
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const targetBills = await tx.vendorBill.findMany({
+        where: { id: { in: normalizedAllocations.map((a) => a.billId) } },
+      });
+      const billById = new Map(targetBills.map((b) => [b.id, b]));
+
+      let detectedVendorId: string | null = awardingBodyId ? String(awardingBodyId) : null;
+      let detectedVendorName = "";
+
+      for (const { billId, amount } of normalizedAllocations) {
+        const bill = billById.get(billId);
+        if (!bill) {
+          throw new Error(`Vendor bill (${billId}) not found.`);
+        }
+        if (bill.status === "CANCELLED" || bill.status === "DRAFT") {
+          throw new Error(`Vendor bill ${bill.billNumber} cannot receive payments in ${bill.status} status.`);
+        }
+        if (!detectedVendorId) {
+          detectedVendorId = bill.awardingBodyId;
+        } else if (bill.awardingBodyId !== detectedVendorId) {
+          throw new Error("All bills on a single Vendor Receipt must belong to the same vendor.");
+        }
+        detectedVendorName = bill.vendorName;
+
+        const currentBalance = Number(bill.balance);
+        if (amount > currentBalance + 0.01) {
+          throw new Error(`Payment for ${bill.billNumber} (AED ${amount.toFixed(2)}) exceeds outstanding balance (AED ${currentBalance.toFixed(2)}).`);
+        }
+      }
+
+      const paymentNumber = await allocateNextVendorPaymentNumber(tx);
+      const validMethod = normalizeVendorPaymentMethod(paymentMethod);
+      const parsedPayDate = paymentDate ? parseVendorDate(paymentDate) : new Date();
+
+      const updatedBills: any[] = [];
+      const createdPayments: any[] = [];
+      let totalPaid = 0;
+
+      for (const { billId, amount } of normalizedAllocations) {
+        const bill = billById.get(billId)!;
+        const payment = await tx.vendorPayment.create({
+          data: {
+            billId: bill.id,
+            paymentNumber,
+            amount: new Prisma.Decimal(amount),
+            paymentDate: parsedPayDate,
+            paymentMethod: validMethod,
+            referenceNo: referenceNo || null,
+            bankAccount: bankAccount || null,
+            notes: notes || null,
+            createdById: req.user.id,
+            createdByName: req.user.name,
+          },
+        });
+        createdPayments.push(payment);
+        totalPaid = Number((totalPaid + amount).toFixed(2));
+
+        const newPaidAmount = Number((Number(bill.paidAmount) + amount).toFixed(2));
+        const newBalance = Number(Math.max(0, Number(bill.totalAmount) - newPaidAmount).toFixed(2));
+        const newStatus: VendorBillStatus = newBalance <= 0.001 ? "PAID" : "PARTIALLY_PAID";
+
+        const updatedBill = await tx.vendorBill.update({
+          where: { id: bill.id },
+          data: {
+            paidAmount: new Prisma.Decimal(newPaidAmount),
+            balance: new Prisma.Decimal(newBalance),
+            status: newStatus,
+            updatedById: req.user.id,
+            updatedByName: req.user.name,
+          },
+          include: vendorBillInclude,
+        });
+        updatedBills.push(updatedBill);
+      }
+
+      return { paymentNumber, totalPaid, vendorName: detectedVendorName, updatedBills, createdPayments };
+    }, { maxWait: 30000, timeout: 30000 });
+
+    const billNumsLabel = result.updatedBills.map((b: any) => b.billNumber).join(", ");
+    await recordAudit({
+      entity: "VendorPayment",
+      action: "Created",
+      entityId: result.createdPayments[0]?.id || result.paymentNumber,
+      performedById: req.user.id,
+      performedByName: req.user.name,
+      details: `Created vendor receipt ${result.paymentNumber} of AED ${result.totalPaid.toFixed(2)} for ${result.vendorName} (${billNumsLabel})`,
+      data: { paymentNumber: result.paymentNumber, amount: result.totalPaid, billNumbers: billNumsLabel },
+    }).catch(() => {});
+
+    logger.info({ paymentNumber: result.paymentNumber, billCount: result.updatedBills.length, totalPaid: result.totalPaid }, "Multi-bill vendor receipt created");
+    res.status(201).json({
+      success: true,
+      data: {
+        paymentNumber: result.paymentNumber,
+        totalAmount: result.totalPaid,
+        bills: result.updatedBills.map((b: any) => mapVendorBillResponse(b)),
+        payments: result.createdPayments,
+      },
+    });
+  } catch (err: any) {
+    logger.error({ err }, "Error creating multi-bill vendor receipt");
+    res.status(400).json({ error: err.message || "Failed to create vendor receipt." });
+  }
+});
+
 // POST /api/finance/vendor-bills/:id/payments
 router.post("/vendor-bills/:id/payments", authenticateJWT, requirePermission("edit_invoice"), authorizeRoles(["super_admin", "admin", "operation_admin"]), async (req: any, res): Promise<void> => {
   const id = req.params.id as string;
@@ -1279,41 +1421,15 @@ router.post("/vendor-bills/:id/payments", authenticateJWT, requirePermission("ed
         throw new Error(`Payment amount (AED ${paymentAmt.toFixed(2)}) cannot exceed outstanding bill balance (AED ${currentBalance.toFixed(2)}).`);
       }
 
-      // Generate PAY-800X number via Sequence generator
-      let seq = await tx.sequence.findUnique({ where: { name: "vendor_payment" } });
-      if (!seq) {
-        const maxResult = await tx.$queryRaw<Array<{ max_number: number | null }>>`
-          SELECT MAX((regexp_replace("paymentNumber", '[^0-9]', '', 'g'))::int) AS max_number
-          FROM "VendorPayment"
-          WHERE "paymentNumber" LIKE 'PAY-%'
-        `;
-        const maxExisting = maxResult[0]?.max_number;
-        const initialValue = maxExisting !== null && maxExisting !== undefined ? maxExisting : 8000;
-        seq = await tx.sequence.create({
-          data: { name: "vendor_payment", currentValue: initialValue },
-        });
-      }
-
-      const updatedSeq = await tx.sequence.update({
-        where: { name: "vendor_payment" },
-        data: { currentValue: { increment: 1 } },
-      });
-
-      const paymentNumber = `PAY-${updatedSeq.currentValue}`;
-
-      const validMethod: VendorPaymentMethod =
-        paymentMethod === "BANK_TRANSFER"
-          ? "BANK_TRANSFER"
-          : paymentMethod === "CHEQUE"
-          ? "CHEQUE"
-          : "CASH";
+      const paymentNumber = await allocateNextVendorPaymentNumber(tx);
+      const validMethod = normalizeVendorPaymentMethod(paymentMethod);
 
       await tx.vendorPayment.create({
         data: {
           billId: bill.id,
           paymentNumber,
           amount: new Prisma.Decimal(paymentAmt),
-          paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
+          paymentDate: parseVendorDate(paymentDate),
           paymentMethod: validMethod,
           referenceNo,
           bankAccount,
