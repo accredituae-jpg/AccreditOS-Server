@@ -21,6 +21,7 @@ import {
 } from "../utils/queryEngine/index.js";
 
 import { invalidateDashboardStatsCache } from "./dashboard.js";
+import { generateMonthlyExcelReport } from "../services/monthlyExcelReport.service.js";
 
 const router = Router();
 
@@ -2920,6 +2921,54 @@ router.get(
         });
     }
   },
+);
+
+// GET /api/finance/reports/monthly-excel?year=2026&month=11
+// Downloads the 3-sheet styled Monthly Extended Excel Report (Sales Invoices, Expenses & Salary, Vendor Bills & COGS)
+router.get(
+  "/reports/monthly-excel",
+  authenticateJWT,
+  requirePermission("finance"),
+  async (req, res): Promise<void> => {
+    const yearRaw = Number(req.query.year);
+    const monthRaw = Number(req.query.month);
+
+    if (
+      !Number.isInteger(yearRaw) ||
+      yearRaw < 2000 ||
+      yearRaw > 2100 ||
+      !Number.isInteger(monthRaw) ||
+      monthRaw < 1 ||
+      monthRaw > 12
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Valid year (2000-2100) and month (1-12) query parameters are required.",
+      });
+      return;
+    }
+
+    try {
+      const { buffer, filename } = await generateMonthlyExcelReport(yearRaw, monthRaw);
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      );
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${filename}"`
+      );
+      res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+      res.setHeader("Content-Length", String(buffer.length));
+      res.send(buffer);
+    } catch (err: any) {
+      logger.error({ err, year: yearRaw, month: monthRaw }, "Failed to generate monthly Excel report");
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate monthly Excel report.",
+      });
+    }
+  }
 );
 
 export default router;
