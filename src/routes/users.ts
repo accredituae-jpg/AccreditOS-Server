@@ -4,7 +4,7 @@ import { randomBytes } from "crypto";
 import type { Response } from "express";
 import { Prisma, Role } from "@prisma/client";
 import prisma from "../prisma.js";
-import { authenticateJWT, AuthenticatedRequest } from "../middleware/auth.js";
+import { authenticateJWT, invalidateUserAuthCache, AuthenticatedRequest } from "../middleware/auth.js";
 import { requirePermission } from "../middleware/permissions.js";
 import logger from "../logger.js";
 import { successResponse, errorResponse } from "../utils/apiResponse.js";
@@ -416,6 +416,7 @@ router.put("/:id", authenticateJWT, requirePermission("edit_user"), async (req: 
       select: USER_SELECT,
     });
 
+    invalidateUserAuthCache(user.id);
     logger.info({ id: user.id, email: user.email, role: user.role }, "User updated successfully");
     await recordAudit({
       entity: "User",
@@ -472,6 +473,7 @@ router.delete("/:id", authenticateJWT, requirePermission("delete_user"), async (
       }
     });
 
+    invalidateUserAuthCache(id);
     logger.info({ id, email: user.email }, "User soft deleted successfully");
     await recordAudit({
       entity: "User",

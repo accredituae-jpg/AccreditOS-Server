@@ -11,6 +11,24 @@ if (!JWT_SECRET) {
 }
 
 const AUTH_JWT_SECRET: string = JWT_SECRET;
+const USER_CACHE_TTL_MS = 60_000;
+
+interface CachedUserStatus {
+  expiresAt: number;
+}
+
+const activeUserCache = new Map<string, CachedUserStatus>();
+
+/**
+ * Invalidate cached active-user auth state immediately when a user is edited, deactivated, or deleted.
+ */
+export function invalidateUserAuthCache(userId?: string): void {
+  if (userId) {
+    activeUserCache.delete(userId);
+  } else {
+    activeUserCache.clear();
+  }
+}
 
 export interface AuthenticatedRequest extends Request {
   user?: {
@@ -40,15 +58,26 @@ export async function authenticateJWT(
 
   try {
     const decoded = jwt.verify(token, AUTH_JWT_SECRET) as any;
+    const cached = activeUserCache.get(decoded.id);
+    if (cached && cached.expiresAt > Date.now()) {
+      req.user = decoded;
+      next();
+      return;
+    }
+
     const user = await prisma.user.findFirst({
       where: { id: decoded.id, isDeleted: false, isActive: true },
+      select: { id: true },
     });
     if (!user) {
+      activeUserCache.delete(decoded.id);
       res
         .status(403)
         .json({ error: "Access denied. Account is inactive or deleted." });
       return;
     }
+
+    activeUserCache.set(decoded.id, { expiresAt: Date.now() + USER_CACHE_TTL_MS });
     req.user = decoded;
     next();
   } catch (err) {

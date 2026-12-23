@@ -65,7 +65,131 @@ router.get(
           ? { gte: bounds.prevStart as Date, lt: bounds.prevEnd as Date }
           : undefined;
 
-      // 1. Operational Counts
+      // Run operational counts, unified financial metrics, and legacy finance aggregates in parallel
+      // (eliminates sequential cross-region DB waterfalls)
+      const [
+        opsResults,
+        unifiedMetrics,
+        legacyFinanceRaw,
+      ] = await Promise.all([
+        // 1. Operational Counts
+        Promise.all([
+          prisma.client.count({
+            where: {
+              isDeleted: false,
+              status: "active",
+              companyName: { not: "Individual Candidate", mode: "insensitive" },
+            },
+          }),
+          bounds.hasPrev && bounds.start
+            ? prisma.client.count({
+                where: {
+                  isDeleted: false,
+                  status: "active",
+                  createdAt: { lt: bounds.start },
+                  companyName: { not: "Individual Candidate", mode: "insensitive" },
+                },
+              })
+            : Promise.resolve(0),
+          prisma.training.count({
+            where: {
+              status: "completed",
+              ...(hasDateRange ? { regDate: dateFilter } : {}),
+            },
+          }),
+          bounds.hasPrev && prevDateFilter
+            ? prisma.training.count({
+                where: {
+                  status: "completed",
+                  regDate: prevDateFilter,
+                },
+              })
+            : Promise.resolve(0),
+          prisma.training.count({ where: { status: "upcoming" } }),
+          prisma.training.count({ where: { status: "pending" } }),
+          prisma.certificate.count({
+            where: {
+              status: { in: ["sent", "printed", "distributed"] },
+              expiryDate: {
+                gte: new Date(),
+                lte: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
+              },
+            },
+          }),
+        ]),
+
+        // 2. Financial Metrics via Unified Financial Service (if user has finance permission)
+        canViewFinance
+          ? UnifiedFinancialCalculationService.calculateFinancialMetrics(
+              period as FinancialPeriod,
+              startDateStr,
+              endDateStr,
+            )
+          : Promise.resolve(null),
+
+        // 3. Fallback Legacy Raw Financial Queries (if user has finance permission)
+        canViewFinance
+          ? Promise.all([
+              prisma.invoice.findMany({
+                where: {
+                  status: { not: "cancelled" },
+                  ...(hasDateRange ? { date: dateFilter } : {}),
+                },
+                select: {
+                  status: true,
+                  totalAmount: true,
+                  paidAmount: true,
+                },
+              }),
+              bounds.hasPrev && prevDateFilter
+                ? prisma.invoice.findMany({
+                    where: {
+                      status: { not: "cancelled" },
+                      date: prevDateFilter,
+                    },
+                    select: {
+                      status: true,
+                      totalAmount: true,
+                      paidAmount: true,
+                    },
+                  })
+                : Promise.resolve([]),
+              prisma.invoice.aggregate({
+                where: {
+                  status: { notIn: ["draft", "paid", "cancelled"] },
+                  ...(bounds.end ? { date: { lt: bounds.end } } : {}),
+                },
+                _sum: { balance: true },
+              }),
+              bounds.hasPrev && prevDateFilter
+                ? prisma.invoice.aggregate({
+                    where: {
+                      status: { notIn: ["draft", "paid", "cancelled"] },
+                      date: { lt: bounds.prevEnd! },
+                    },
+                    _sum: { balance: true },
+                  })
+                : Promise.resolve({ _sum: { balance: null } }),
+              prisma.expense.aggregate({
+                where: {
+                  isDeleted: false,
+                  ...(hasDateRange ? { date: dateFilter } : {}),
+                },
+                _sum: { amount: true },
+              }),
+              bounds.hasPrev && prevDateFilter
+                ? prisma.expense.aggregate({
+                    where: {
+                      isDeleted: false,
+                      date: prevDateFilter,
+                    },
+                    _sum: { amount: true },
+                  })
+                : Promise.resolve({ _sum: { amount: null } }),
+            ])
+          : Promise.resolve(null),
+      ]);
+
       const [
         clientsCount,
         prevClientsCount,
@@ -74,121 +198,7 @@ router.get(
         upcomingTrainingsCount,
         pendingTrainingsCount,
         expiringCertificatesCount,
-      ] = await Promise.all([
-        prisma.client.count({
-          where: {
-            isDeleted: false,
-            status: "active",
-            companyName: { not: "Individual Candidate", mode: "insensitive" },
-          },
-        }),
-        bounds.hasPrev && bounds.start
-          ? prisma.client.count({
-              where: {
-                isDeleted: false,
-                status: "active",
-                createdAt: { lt: bounds.start },
-                companyName: { not: "Individual Candidate", mode: "insensitive" },
-              },
-            })
-          : Promise.resolve(0),
-        prisma.training.count({
-          where: {
-            status: "completed",
-            ...(hasDateRange ? { regDate: dateFilter } : {}),
-          },
-        }),
-        bounds.hasPrev && prevDateFilter
-          ? prisma.training.count({
-              where: {
-                status: "completed",
-                regDate: prevDateFilter,
-              },
-            })
-          : Promise.resolve(0),
-        prisma.training.count({ where: { status: "upcoming" } }),
-        prisma.training.count({ where: { status: "pending" } }),
-        prisma.certificate.count({
-          where: {
-            status: { in: ["sent", "printed", "distributed"] },
-            expiryDate: {
-              gte: new Date(),
-              lte: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
-            },
-          },
-        }),
-      ]);
-
-      // 2. Financial Metrics via Unified Financial Service (if user has finance permission)
-      const unifiedMetrics = canViewFinance
-        ? await UnifiedFinancialCalculationService.calculateFinancialMetrics(
-            period as FinancialPeriod,
-            startDateStr,
-            endDateStr,
-          )
-        : null;
-
-      // 3. Fallback Legacy Raw Financial Queries (if user has finance permission)
-      const legacyFinanceRaw = canViewFinance
-        ? await Promise.all([
-            prisma.invoice.findMany({
-              where: {
-                status: { not: "cancelled" },
-                ...(hasDateRange ? { date: dateFilter } : {}),
-              },
-              select: {
-                status: true,
-                totalAmount: true,
-                paidAmount: true,
-              },
-            }),
-            bounds.hasPrev && prevDateFilter
-              ? prisma.invoice.findMany({
-                  where: {
-                    status: { not: "cancelled" },
-                    date: prevDateFilter,
-                  },
-                  select: {
-                    status: true,
-                    totalAmount: true,
-                    paidAmount: true,
-                  },
-                })
-              : Promise.resolve([]),
-            prisma.invoice.aggregate({
-              where: {
-                status: { notIn: ["draft", "paid", "cancelled"] },
-                ...(bounds.end ? { date: { lt: bounds.end } } : {}),
-              },
-              _sum: { balance: true },
-            }),
-            bounds.hasPrev && bounds.prevEnd
-              ? prisma.invoice.aggregate({
-                  where: {
-                    status: { notIn: ["draft", "paid", "cancelled"] },
-                    date: { lt: bounds.prevEnd },
-                  },
-                  _sum: { balance: true },
-                })
-              : Promise.resolve({ _sum: { balance: null } }),
-            prisma.expense.aggregate({
-              where: {
-                isDeleted: false,
-                ...(hasDateRange ? { date: dateFilter } : {}),
-              },
-              _sum: { amount: true },
-            }),
-            bounds.hasPrev && prevDateFilter
-              ? prisma.expense.aggregate({
-                  where: {
-                    isDeleted: false,
-                    date: prevDateFilter,
-                  },
-                  _sum: { amount: true },
-                })
-              : Promise.resolve({ _sum: { amount: null } }),
-          ])
-        : null;
+      ] = opsResults;
 
       const getPercentChange = (curr: number, prev: number) => {
         if (!bounds.hasPrev) return 0;

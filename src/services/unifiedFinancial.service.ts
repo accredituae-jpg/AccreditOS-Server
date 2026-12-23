@@ -324,13 +324,10 @@ export class UnifiedFinancialCalculationService {
       ? { gte: start as Date, lt: end as Date }
       : undefined;
 
-    // --------------------------------------------------------------------------
-    // STAGED BATCH EXECUTION: Execute queries in controlled batches of 3-4 queries
-    // Prevents connection pool starvation on external Supabase pooler connections.
-    // --------------------------------------------------------------------------
-    
-    // Batch 1: Invoices, Accounts Receivable & Receipts
-    const [activeInvoices, allTimeUnpaidInvoices, receipts] = await Promise.all([
+    // Execute queries in parallel when using the pooled client (pool max=30)
+    // to avoid 3 sequential cross-region round-trips; keep staged if inside a single-tx client.
+    const fetchBatch1 = () =>
+      Promise.all([
       // 1. Invoices in period
       db.invoice.findMany({
         where: {
@@ -385,8 +382,8 @@ export class UnifiedFinancialCalculationService {
       }),
     ]);
 
-    // Batch 2: Operating Expenses, Vendor Bills & Vendor Payments
-    const [expenses, activeVendorBills, allActiveBills, vendorPayments] = await Promise.all([
+    const fetchBatch2 = () =>
+      Promise.all([
       // 4. Paid expenses in period
       db.expense.findMany({
         where: {
@@ -442,14 +439,8 @@ export class UnifiedFinancialCalculationService {
       }),
     ]);
 
-    // Batch 3: Certificates, Cash Sums & Operational Counts
-    const [
-      unbilledCertificates,
-      billedCertificatesCount,
-      allUnbilledCerts,
-      allTimeCashSums,
-      opsCounts,
-    ] = await Promise.all([
+    const fetchBatch3 = () =>
+      Promise.all([
       // 8. Unbilled Certificates in Period
       db.certificate.findMany({
         where: {
@@ -569,6 +560,34 @@ export class UnifiedFinancialCalculationService {
         }),
       ]),
     ]);
+
+    let activeInvoices: Awaited<ReturnType<typeof fetchBatch1>>[0];
+    let allTimeUnpaidInvoices: Awaited<ReturnType<typeof fetchBatch1>>[1];
+    let receipts: Awaited<ReturnType<typeof fetchBatch1>>[2];
+    let expenses: Awaited<ReturnType<typeof fetchBatch2>>[0];
+    let activeVendorBills: Awaited<ReturnType<typeof fetchBatch2>>[1];
+    let allActiveBills: Awaited<ReturnType<typeof fetchBatch2>>[2];
+    let vendorPayments: Awaited<ReturnType<typeof fetchBatch2>>[3];
+    let unbilledCertificates: Awaited<ReturnType<typeof fetchBatch3>>[0];
+    let billedCertificatesCount: Awaited<ReturnType<typeof fetchBatch3>>[1];
+    let allUnbilledCerts: Awaited<ReturnType<typeof fetchBatch3>>[2];
+    let allTimeCashSums: Awaited<ReturnType<typeof fetchBatch3>>[3];
+    let opsCounts: Awaited<ReturnType<typeof fetchBatch3>>[4];
+
+    if (txClient) {
+      [activeInvoices, allTimeUnpaidInvoices, receipts] = await fetchBatch1();
+      [expenses, activeVendorBills, allActiveBills, vendorPayments] = await fetchBatch2();
+      [unbilledCertificates, billedCertificatesCount, allUnbilledCerts, allTimeCashSums, opsCounts] =
+        await fetchBatch3();
+    } else {
+      // Two controlled waves (avoids opening 16+ simultaneous TLS sockets on Supabase pooler)
+      [
+        [activeInvoices, allTimeUnpaidInvoices, receipts],
+        [expenses, activeVendorBills, allActiveBills, vendorPayments],
+      ] = await Promise.all([fetchBatch1(), fetchBatch2()]);
+      [unbilledCertificates, billedCertificatesCount, allUnbilledCerts, allTimeCashSums, opsCounts] =
+        await fetchBatch3();
+    }
 
     // --------------------------------------------------------------------------
     // 1. INVOICES (Gross Billing, Invoiced VAT, In-period & All-Time AR)

@@ -10,9 +10,12 @@ let prisma: PrismaClient;
 if (connectionString && !connectionString.includes("[YOUR_PROJECT_ID]")) {
   const pool = new pg.Pool({
     connectionString,
-    max: 30,
-    idleTimeoutMillis: 60000,
-    connectionTimeoutMillis: 20000,
+    max: 10, // Matches Supabase pooler comfortably without TLS handshake storms
+    min: 2,
+    idleTimeoutMillis: 300_000, // Keep warm connections alive for 5 minutes (avoids ~2.6s TLS reconnects)
+    connectionTimeoutMillis: 30_000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
   });
   const adapter = new PrismaPg(pool);
   prisma = new PrismaClient({ adapter });

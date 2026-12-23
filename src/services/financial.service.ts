@@ -66,19 +66,44 @@ export class FinancialCalculationService {
         }
       );
 
-      // Align line item subtotal, VAT and total in DB with post-discount VAT
-      if (totals.lineItems) {
-        for (const item of totals.lineItems) {
-          if (item.id) {
-            await db.invoiceLineItem.update({
-              where: { id: item.id },
-              data: {
-                lineSubtotal: item.lineSubtotal,
-                lineVat: item.lineVat,
-                lineTotal: item.lineTotal,
-              },
-            });
-          }
+      // Align only changed line items in a single bulk SQL update (eliminates N sequential round-trips)
+      if (totals.lineItems && totals.lineItems.length > 0) {
+        const existingById = new Map(invoice.lineItems.map((li) => [li.id, li]));
+        const changedRows = totals.lineItems.filter((item) => {
+          if (!item.id) return false;
+          const prev = existingById.get(item.id);
+          if (!prev) return true;
+          return (
+            !new Prisma.Decimal(prev.lineSubtotal).equals(item.lineSubtotal) ||
+            !new Prisma.Decimal(prev.lineVat).equals(item.lineVat) ||
+            !new Prisma.Decimal(prev.lineTotal).equals(item.lineTotal)
+          );
+        });
+
+        if (changedRows.length === 1) {
+          const item = changedRows[0];
+          await db.invoiceLineItem.update({
+            where: { id: item.id },
+            data: {
+              lineSubtotal: item.lineSubtotal,
+              lineVat: item.lineVat,
+              lineTotal: item.lineTotal,
+            },
+          });
+        } else if (changedRows.length > 1) {
+          const values = changedRows.map(
+            (item) =>
+              Prisma.sql`(${item.id}::text, ${item.lineSubtotal.toString()}::numeric(12,2), ${item.lineVat.toString()}::numeric(12,2), ${item.lineTotal.toString()}::numeric(12,2))`
+          );
+          await db.$executeRaw`
+            UPDATE "InvoiceLineItem" AS li
+            SET "lineSubtotal" = v.sub,
+                "lineVat" = v.vat,
+                "lineTotal" = v.tot,
+                "updatedAt" = NOW()
+            FROM (VALUES ${Prisma.join(values)}) AS v(id, sub, vat, tot)
+            WHERE li.id = v.id
+          `;
         }
       }
 
